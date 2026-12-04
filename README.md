@@ -7,6 +7,8 @@
 - 用**同一批任务**同时试跑**两组「每周期额度 / 周期」**（页面上即方案 A / B）；
 - 两类任务**共享每周期额度**，用满就停跑等下一周期，**已算进度跨周期保留**；
 - 预览到截止时刻还没完成就**在该时刻终止**，**已用掉的额度照扣**；
+- 缩图任务的 CPU 毫秒不必手填：试跑页内置**缩图 CPU 用时校准**，选定张数后用
+  内置样图逐张实测缩放阶段的**进程 CPU 用时**，合计可一键回填到指定缩图任务；
 - 策略可切换：**给预览留额度**（EDF 优先 + 每周期硬预留 R）或**让批任务先用**（缩图 FIFO 严格优先）；
 - 逐项显示每个任务的**完成 / 超时时刻**，甘特图与时间带上**标出额度耗尽后停跑的时段**、周期边界与预览截止线，并给出两组对比和相对“无限额度基线”的缩图变慢百分比。
 
@@ -63,6 +65,24 @@ python -m app.web            # 或 flask --app app.web run --debug
      跨周期标记、较基线额外耗时）、逐周期额度使用条与停跑时段清单。
 
 改任意输入后再次点击即可重跑；两组始终使用当前表格里的同一批任务。
+
+### 缩图 CPU 用时校准怎么用
+
+任务表里缩图行的「所需 CPU ms」默认手填，页面第 1 步下方的**校准卡**可实测：
+
+1. 选**校准样图张数**（1–8，内置 8 张不同尺寸的内存样图，无需上传文件）；
+2. 点**开始校准**：后台对每张样图跑一遍纯标准库的面积平均缩放，用
+   `time.process_time()` 量**缩放阶段的本进程 CPU 用时**（整数毫秒），逐张显示
+   待测 / 测量中 / 有效 / 重叠重测；
+3. **服务一次只校准一批**，批次进行中再次发起会被拒绝（HTTP 409）；
+4. 校准时照常可以点「开始试跑」：仿真**不必等整批测完**，已受理的仿真会
+   **排到尚未开始测的样图前面**（正在测的那张不打断）；某张样本的测量窗口一旦
+   与仿真执行时段**重叠就自动作废重测**，仿真**报错也一样**触发重测，其余已测好的
+   有效样本保留；
+5. 凑齐所选张数的有效样本后，卡片给出**合计 CPU 毫秒**；在「回填到缩图任务」
+   下拉选一个缩图行并点**回填**，该值写入它的「所需 CPU ms」，随后即可直接试跑；
+6. 校准**失败会显示原因并保留上次成功值**（回填仍取上次成功批次）；也可随时
+   **取消校准**。校准状态保存在服务进程内，重启后清空。
 
 ## 仿真模型口径
 
@@ -132,6 +152,33 @@ curl -s http://localhost:8000/api/defaults | curl -s -X POST \
   -d @- | python3 -m json.tool | less
 ```
 
+### 缩图 CPU 用时校准 API
+
+`/api/simulate` 已被校准管理器包裹：每个仿真（含返回 400/500 的失败仿真）都会
+登记一个执行窗口，用于与校准样本做重叠判断并触发重测。校准接口：
+
+| 方法 / 路径 | 作用 |
+| --- | --- |
+| `GET /api/calibration` | 当前批次与上次成功值的完整状态（前端轮询） |
+| `GET /api/calibration/samples` | 内置样图清单（尺寸、目标尺寸、字节数） |
+| `POST /api/calibration/start` |  body `{"sample_count": n}`（1–8），发起一批，`202`；张数越界 `400`、已有批次在跑 `409` |
+| `POST /api/calibration/cancel` | 取消当前批次；无批次时 `409` |
+| `POST /api/calibration/apply` | body `{"task_id": "th-1"}`，返回上次成功合计 `cpu_ms`；无成功值 `409` |
+
+`GET /api/calibration` 的 `batch.samples[]` 中每个样本含
+`state`（`pending/measuring/valid/invalidated/failed`）、`attempts`、
+`cpu_ms`、`invalidated_by_simulation` 与 `last_error`；顶层 `last_success`
+在失败/取消后仍保留上一次成功批次。示例：
+
+```bash
+curl -s -X POST http://localhost:8000/api/calibration/start \
+  -H 'Content-Type: application/json' -d '{"sample_count": 4}'
+# 轮询直到 batch.status == "done"
+curl -s http://localhost:8000/api/calibration
+curl -s -X POST http://localhost:8000/api/calibration/apply \
+  -H 'Content-Type: application/json' -d '{"task_id": "th-1"}'
+```
+
 ## 目录结构
 
 ```
@@ -143,10 +190,13 @@ curl -s http://localhost:8000/api/defaults | curl -s -X POST \
 │   ├── __init__.py
 │   ├── simulator.py        # 核心仿真引擎（校验 + 分块事件调度 + 基线 + 汇总）
 │   ├── scenario.py         # 内置示例批次与默认 A/B 方案
-│   ├── web.py              # Flask 路由：/、/api/health、/api/defaults、/api/simulate
+│   ├── samples.py          # 内置样图生成 + 纯标准库面积平均缩放 + 进程 CPU 测量
+│   ├── calibration.py      # 校准批次管理：后台逐张测量、仿真插队、重叠作废重测、上次成功值
+│   ├── web.py              # Flask 路由：页面、/api/simulate（含插队登记）、/api/calibration/*
 │   ├── templates/index.html
 │   └── static/{app.js,style.css}
 ├── tests/test_simulator.py # 12 个用例：跨周期、超时、策略、预留、60 例随机等价、API
+├── tests/test_calibration.py # 24 个用例：样图缩放、批次、插队、重叠重测、失败保留、HTTP
 ├── scripts/run_tests.sh
 └── docs/VERIFICATION.md    # 实测结果与余项
 ```
@@ -159,7 +209,7 @@ bash scripts/run_tests.sh
 # 或：python3 -m unittest discover -s tests -v
 ```
 
-实测 12 个用例全部通过；关键实测数字、jsdom 前端冒烟与对照实验见
+实测 36 个用例全部通过；关键实测数字、jsdom 前端冒烟与对照实验见
 [`docs/VERIFICATION.md`](docs/VERIFICATION.md)。
 
 ## 已知边界 / 余项
@@ -170,3 +220,9 @@ bash scripts/run_tests.sh
 - 硬预留为“不借用”保守口径；如需“预留可被批任务借用、预览到达再抢占”
   等更细策略，可在引擎中扩展。
 - 页面固定两组方案编辑卡（API 已支持最多 4 组），暂无结果导出/存档。
+- 校准样图与缩放器为**纯标准库内存实现**（无 Pillow 等第三方依赖），量到的是
+  该缩放算法在当前容器/机型上的**本进程 CPU 用时**，用于给缩图任务一个可复核的
+  数量级估计；与生产环境真实图片解码/编码、IO 链路不同，不能替代线上压测。
+- 校准状态（含上次成功值）保存在**进程内存**，依赖 gunicorn 单 worker；
+  多 worker 或重启后不保留。若要跨进程/重启持久化，需外接存储。
+- 单张样图最多重测 8 次（持续被仿真打断才会触及），超限判整批失败并保留上次成功值。

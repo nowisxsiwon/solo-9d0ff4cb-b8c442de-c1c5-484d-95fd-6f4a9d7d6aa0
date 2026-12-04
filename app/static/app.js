@@ -12,6 +12,11 @@ const state = {
   profiles: [],
   result: null,
   seq: 0,
+  calibration: {
+    available: 8,
+    pollTimer: null,
+    last: null,
+  },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -614,6 +619,219 @@ function renderResults(data) {
 }
 
 /* ---------------------------------------------------------------------------
+ * 缩图 CPU 用时校准
+ * ------------------------------------------------------------------------- */
+
+const CAL_STATE_LABEL = {
+  pending: "待测",
+  measuring: "测量中",
+  valid: "有效",
+  invalidated: "重叠重测",
+  failed: "失败",
+};
+const CAL_BATCH_LABEL = {
+  running: "校准进行中",
+  done: "校准完成",
+  failed: "校准失败",
+  cancelled: "已取消",
+};
+
+function setCalError(message) {
+  const box = $("#cal-error");
+  if (!message) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = message;
+}
+
+function stopCalPolling() {
+  if (state.calibration.pollTimer !== null) {
+    clearInterval(state.calibration.pollTimer);
+    state.calibration.pollTimer = null;
+  }
+}
+
+function renderApplyTargetOptions() {
+  const sel = $("#cal-apply-target");
+  const thumbs = state.tasks.filter((t) => t.type === "thumb");
+  const prev = sel.value;
+  sel.innerHTML = thumbs.length
+    ? thumbs.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}（${esc(t.id)}）</option>`).join("")
+    : `<option value="">（表格里还没有缩图任务）</option>`;
+  if (thumbs.some((t) => t.id === prev)) sel.value = prev;
+  refreshApplyButton();
+}
+
+function refreshApplyButton() {
+  const btn = $("#cal-apply-btn");
+  const sel = $("#cal-apply-target");
+  const hasSuccess = state.calibration.last !== null;
+  btn.disabled = !hasSuccess || !sel.value;
+}
+
+function renderCalSamples(batch) {
+  const host = $("#cal-samples");
+  if (!batch) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+  host.hidden = false;
+  host.innerHTML = batch.samples.map((it) => {
+    const cls = `cal-chip cal-${it.state}`;
+    const cpu = it.cpu_ms === null || it.cpu_ms === undefined ? "—" : `${fmtNum(it.cpu_ms)} ms`;
+    const title = it.last_error ? ` title="${esc(it.last_error)}"` : "";
+    return `
+      <div class="cal-sample ${cls}"${title}>
+        <div class="cs-name">${esc(it.sample_id)}</div>
+        <div class="cs-state">${CAL_STATE_LABEL[it.state] || it.state}${it.attempts > 1 ? ` ×${it.attempts}` : ""}</div>
+        <div class="cs-cpu">${cpu}</div>
+      </div>`;
+  }).join("");
+}
+
+function renderCalibration(status) {
+  const batch = status.batch;
+  const running = status.running;
+  state.calibration.available = status.available_samples;
+  state.calibration.last = status.last_success;
+  $("#cal-count-note").textContent = `共 ${status.available_samples} 张内置样图可选`;
+  $("#cal-count").max = String(status.available_samples);
+
+  // 控件启停
+  $("#cal-start-btn").disabled = running;
+  $("#cal-count").disabled = running;
+  $("#cal-cancel-btn").hidden = !running;
+
+  // 合计与上次成功值
+  const totalEl = $("#cal-total");
+  const lastEl = $("#cal-last-success");
+  if (batch && batch.status === "done") {
+    totalEl.textContent = `${fmtNum(batch.total_cpu_ms)} ms`;
+    totalEl.classList.add("is-ready");
+  } else if (running) {
+    totalEl.textContent = batch ? `${fmtNum(batch.total_cpu_ms)} ms（累计有效）` : "…";
+    totalEl.classList.remove("is-ready");
+  } else {
+    totalEl.textContent = "—";
+    totalEl.classList.remove("is-ready");
+  }
+  if (status.last_success) {
+    lastEl.textContent = `上次成功：${fmtNum(status.last_success.total_cpu_ms)} ms`
+      + `（${status.last_success.requested_count} 张，批次 ${status.last_success.batch_id.slice(-6)}）`;
+  } else {
+    lastEl.textContent = "尚未有成功校准";
+  }
+
+  // 状态行 + 错误
+  const line = $("#cal-status-line");
+  if (batch) {
+    line.hidden = false;
+    const validCount = batch.samples.filter((s) => s.state === "valid").length;
+    let tone = "";
+    if (batch.status === "done") tone = "cal-tone-ok";
+    else if (batch.status === "failed") tone = "cal-tone-bad";
+    else if (batch.status === "cancelled") tone = "cal-tone-warn";
+    line.className = `cal-status-line ${tone}`;
+    line.innerHTML = `<b>${CAL_BATCH_LABEL[batch.status] || batch.status}</b> · 有效样本 ${validCount}/${batch.requested_count}`
+      + (batch.error ? ` · <span class="cal-reason">${esc(batch.error)}</span>` : "");
+    setCalError(batch.status === "failed" ? batch.error : "");
+  } else {
+    line.hidden = true;
+    setCalError("");
+  }
+
+  renderCalSamples(batch);
+  renderApplyTargetOptions();
+}
+
+async function refreshCalibration() {
+  try {
+    const resp = await fetch("/api/calibration");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const status = await resp.json();
+    renderCalibration(status);
+    if (!status.running) stopCalPolling();
+  } catch (err) {
+    stopCalPolling();
+    setCalError(`校准状态获取失败：${err.message || err}`);
+  }
+}
+
+function ensureCalPolling() {
+  if (state.calibration.pollTimer === null) {
+    state.calibration.pollTimer = setInterval(refreshCalibration, 400);
+  }
+}
+
+async function startCalibration() {
+  setCalError("");
+  const raw = $("#cal-count").value;
+  const count = Number(raw);
+  if (!Number.isInteger(count) || count < 1) {
+    setCalError("校准张数必须是不小于 1 的整数");
+    return;
+  }
+  try {
+    const resp = await fetch("/api/calibration/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sample_count: count }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `服务返回 ${resp.status}`);
+    renderCalibration(data);
+    ensureCalPolling();
+  } catch (err) {
+    setCalError(String(err.message || err));
+    refreshCalibration();
+  }
+}
+
+async function cancelCalibration() {
+  try {
+    const resp = await fetch("/api/calibration/cancel", { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `服务返回 ${resp.status}`);
+    renderCalibration(data);
+    refreshCalibration();
+  } catch (err) {
+    setCalError(String(err.message || err));
+  }
+}
+
+async function applyCalibration() {
+  const taskId = $("#cal-apply-target").value;
+  if (!taskId) {
+    setCalError("请先在表格里保留至少一个缩图任务并选中它");
+    return;
+  }
+  try {
+    const resp = await fetch("/api/calibration/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: taskId }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `服务返回 ${resp.status}`);
+    const target = state.tasks.find((t) => t.id === taskId);
+    if (target) {
+      target.cpu_ms = data.cpu_ms;
+      renderTaskRows();
+    }
+    setCalError("");
+    $("#run-status").textContent =
+      `已把校准合计 ${fmtNum(data.cpu_ms)} ms 回填到缩图任务「${target ? target.name : taskId}」，可直接试跑`;
+    $("#tasks-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    setCalError(String(err.message || err));
+  }
+}
+
+/* ---------------------------------------------------------------------------
  * 事件绑定与初始化
  * ------------------------------------------------------------------------- */
 
@@ -641,17 +859,20 @@ function bindEditorEvents() {
     const i = Number(btn.closest("tr").dataset.i);
     state.tasks.splice(i, 1);
     renderTaskRows();
+    renderApplyTargetOptions();
   });
 
   $("#add-preview").addEventListener("click", () => {
     state.tasks.push({ id: nextId("pv"), type: "preview", name: "新预览任务", arrive_ms: 0, cpu_ms: 200, deadline_ms: 800 });
     renderTaskRows();
+    renderApplyTargetOptions();
     const rows = $$("#task-rows tr");
     rows[rows.length - 1]?.scrollIntoView({ block: "nearest" });
   });
   $("#add-thumb").addEventListener("click", () => {
     state.tasks.push({ id: nextId("th"), type: "thumb", name: "新缩图批次", arrive_ms: 0, cpu_ms: 400, deadline_ms: null });
     renderTaskRows();
+    renderApplyTargetOptions();
     const rows = $$("#task-rows tr");
     rows[rows.length - 1]?.scrollIntoView({ block: "nearest" });
   });
@@ -694,6 +915,12 @@ function bindEditorEvents() {
 
   $("#run-btn").addEventListener("click", () => runSimulation());
   $("#rerun-btn").addEventListener("click", () => runSimulation());
+
+  // 校准控件
+  $("#cal-start-btn").addEventListener("click", startCalibration);
+  $("#cal-cancel-btn").addEventListener("click", cancelCalibration);
+  $("#cal-apply-btn").addEventListener("click", applyCalibration);
+  $("#cal-apply-target").addEventListener("change", refreshApplyButton);
 }
 
 async function loadDefaults() {
@@ -706,6 +933,7 @@ async function loadDefaults() {
     state.profiles = data.profiles.map((p) => ({ ...p }));
     renderTaskRows();
     renderProfileEditors();
+    renderApplyTargetOptions();
     $("#run-status").textContent = "已载入示例批次，可直接试跑或修改";
     return true;
   } catch (err) {
@@ -716,6 +944,8 @@ async function loadDefaults() {
 
 document.addEventListener("DOMContentLoaded", async () => {
   bindEditorEvents();
+  renderApplyTargetOptions();
+  refreshCalibration();
   const ok = await loadDefaults();
   if (ok) runSimulation({ scroll: false });
 });

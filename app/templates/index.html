@@ -51,9 +51,49 @@
     </div>
   </section>
 
-  <!-- ============ 2. 两组方案 ============ -->
-  <section class="card" id="profiles-card">
+  <!-- ============ 1b. 缩图 CPU 用时校准 ============ -->
+  <section class="card" id="calibration-card">
     <div class="card-head">
+      <h2><span class="step-no step-no-thumb">校</span>缩图 CPU 用时校准（内置样图）</h2>
+      <div class="card-actions">
+        <button type="button" class="btn btn-ghost" id="cal-cancel-btn" hidden>取消校准</button>
+      </div>
+    </div>
+    <p class="hint">
+      缩图任务的「所需 CPU ms」默认手填。这里用<b>内置样图逐张实测缩放阶段的进程 CPU 用时</b>：
+      选定张数后开始，服务<b>一次只校准一批</b>；校准时提交的仿真不必等整批测完，
+      <b>已受理的仿真会排到尚未开测的样图前面</b>。某张样本若与仿真执行时段重叠（仿真报错同样算）会自动重测，
+      已测好的有效样本保留。凑齐所选张数后给出合计毫秒，可回填到下方指定缩图任务；校准失败会说明原因并保留上次成功值。
+    </p>
+    <div class="cal-grid">
+      <div class="cal-control">
+        <label for="cal-count">校准样图张数</label>
+        <div class="cal-count-row">
+          <input type="number" id="cal-count" min="1" max="8" step="1" value="4">
+          <span class="muted" id="cal-count-note">共 8 张内置样图可选</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="cal-start-btn">开始校准</button>
+      </div>
+      <div class="cal-result">
+        <div class="cal-total-box">
+          <div class="cal-total-label">本批合计 CPU 用时</div>
+          <div class="cal-total-value" id="cal-total">—</div>
+          <div class="cal-last" id="cal-last-success">尚未有成功校准</div>
+        </div>
+        <div class="cal-apply-row">
+          <label for="cal-apply-target">回填到缩图任务</label>
+          <select id="cal-apply-target" aria-label="选择要回填的缩图任务"></select>
+          <button type="button" class="btn" id="cal-apply-btn" disabled>回填所需 CPU ms</button>
+        </div>
+      </div>
+    </div>
+    <div id="cal-error" class="alert alert-error" hidden></div>
+    <div class="cal-status-line" id="cal-status-line" hidden></div>
+    <div class="cal-samples" id="cal-samples" hidden></div>
+  </section>
+
+  <!-- ============ 2. 两组方案 ============ -->
+  <section class="card" id="profiles-card">    <div class="card-head">
       <h2><span class="step-no">2</span> 两组限额与周期</h2>
       <p class="hint inline">两组跑的是上面<b>同一批任务</b>；可分别选调度策略。</p>
     </div>
